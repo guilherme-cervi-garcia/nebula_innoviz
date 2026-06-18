@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<launch>
+    <arg name="sensor_model" default="InnovizOne"/>
+    <arg name="frame_id" default="base_link"/>
+    <arg name="return_mode" default="0"/>
+    <arg name="config_file" default="$(find-pkg-share nebula_innoviz)/config/innoviz_one.param.yaml"/>
+
+    <node_container pkg="rclcpp_components" exec="component_container" name="nebula_innoviz_container" namespace="">
+        <composable_node pkg="nebula_innoviz" plugin="nebula::ros::InnovizRosWrapper" name="nebula_innoviz_ros_wrapper">
+            <param from="$(var config_file)" allow_substs="true"/>
+            <param name="sensor_model" value="$(var sensor_model)"/>
+            <param name="frame_id" value="$(var frame_id)"/>
+            <param name="return_mode" value="$(var return_mode)"/>
+        </composable_node>
+    </node_container>
+</launch>
