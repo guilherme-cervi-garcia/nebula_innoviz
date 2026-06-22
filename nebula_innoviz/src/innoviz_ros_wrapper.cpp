@@ -211,7 +211,11 @@ InnovizRosWrapper::InnovizRosWrapper(const rclcpp::NodeOptions & options)
   }
   RCLCPP_INFO(get_logger(), "Activated %zu buffers", buffers_.size());
 
-  // ── 7. Register frame callback ────────────────────────────────────────────
+  // ── 7. Start grab thread ──────────────────────────────────────────────────
+  running_ = true;
+  grab_thread_ = std::thread(&InnovizRosWrapper::grab_loop, this);
+
+  // ── 8. Register frame callback ────────────────────────────────────────────
   device_->RegisterFrameCallback(
     [this](uint32_t * frame_id) { this->frame_callback(frame_id); });
 
@@ -220,6 +224,14 @@ InnovizRosWrapper::InnovizRosWrapper(const rclcpp::NodeOptions & options)
 
 InnovizRosWrapper::~InnovizRosWrapper()
 {
+  // Signal grab thread to stop and wake it if waiting
+  running_ = false;
+  grab_cv_.notify_all();
+
+  if (grab_thread_.joinable()) {
+    grab_thread_.join();
+  }
+
   if (device_) {
     invz::DeviceClose(device_.get());
   }
@@ -258,22 +270,50 @@ void InnovizRosWrapper::initialize_diagnostics()
 
 void InnovizRosWrapper::frame_callback(uint32_t * frame_id)
 {
-	RCLCPP_INFO(get_logger(), "frame_callback called. frameId: %u", *frame_id);
-  uint32_t frame_number = *frame_id;
-  uint64_t timestamp = 0;
-  uint32_t frame_index = 0;
+  RCLCPP_INFO(get_logger(), "frame_callback called. frameId: %u", *frame_id);
 
-  auto res = device_->GrabFrame(
-    buffers_.data(), buffers_.size(), frame_number, timestamp, frame_index);
-
-  if (res.error_code != invz::ERROR_CODE_OK) {
-    RCLCPP_WARN(get_logger(), "GrabFrame failed: %s", res.error_message.c_str());
-    return;
+  {
+    std::lock_guard<std::mutex> lock(grab_mutex_);
+    frame_ready_ = true;
   }
+  grab_cv_.notify_one();
+}
 
-  diagnostics_.frame_liveness->tick();
+void InnovizRosWrapper::grab_loop()
+{
+  while (running_) {
+    uint32_t frame_number = 0;
 
-  publish_pointcloud(timestamp);
+    {
+      std::unique_lock<std::mutex> lock(grab_mutex_);
+      grab_cv_.wait(lock, [this] { return frame_ready_ || !running_; });
+
+      if (!running_) {
+        break;
+      }
+      frame_ready_ = false;
+    }
+
+    uint64_t timestamp = 0;
+    uint32_t frame_index = 0;
+
+    const auto grab_start = std::chrono::high_resolution_clock::now();
+    auto res = device_->GrabFrame(
+      buffers_.data(), buffers_.size(), frame_number, timestamp);
+    const auto grab_end = std::chrono::high_resolution_clock::now();
+    const double grab_ms = std::chrono::duration<double, std::milli>(grab_end - grab_start).count();
+
+    RCLCPP_INFO(get_logger(), "GrabFrame took %.2f ms (frame %u)", grab_ms, frame_number);
+
+    if (res.error_code != invz::ERROR_CODE_OK) {
+      RCLCPP_WARN(get_logger(), "GrabFrame failed: %s", res.error_message.c_str());
+      continue;
+    }
+
+    diagnostics_.frame_liveness->tick();
+
+    publish_pointcloud(timestamp);
+  }
 }
 
 void InnovizRosWrapper::publish_pointcloud(uint64_t timestamp_ns)

@@ -107,8 +107,43 @@ colcon build --packages-select nebula_innoviz \
 echo "[4/5] Applying CAP_NET_RAW capability..."
 sudo setcap cap_net_raw,cap_net_admin=eip "${BINARY}"
 
-# ── 5. Start recorder in background before launching driver ───────────────────
-echo "[5/5] Starting recorder..."
+echo "Waiting for the sensor to be ready..."
+sleep 15
+
+# ── 5. Interactive topic selection ───────────────────────────────────────────
+echo ""
+echo "Record which topics?"
+echo "  1) /points only"
+echo "  2) All point cloud topics"
+read -rp "Choice [1/2]: " topic_choice
+
+echo ""
+echo "Include debug topics? (debug/decode_duration_ms, debug/publish_duration_ms)"
+read -rp "Choice [y/n]: " debug_choice
+
+TOPICS=("/points")
+
+if [ "${topic_choice}" = "2" ]; then
+  TOPICS+=(
+    "/points_reflection_0"
+    "/points_reflection_1"
+    "/points_reflection_2"
+    "/points_summation"
+  )
+fi
+
+if [ "${debug_choice}" = "y" ]; then
+  TOPICS+=(
+    "/debug/decode_duration_ms"
+    "/debug/publish_duration_ms"
+  )
+fi
+
+echo ""
+echo "[record.sh] Topics to record: ${TOPICS[*]}"
+
+# ── 6. Start recorder in background before launching driver ───────────────────
+echo "[6/6] Starting recorder..."
 source "${WS_DIR}/install/setup.bash"
 
 mkdir -p "${OUTPUT_DIR}"
@@ -117,12 +152,14 @@ BAG_PATH="${OUTPUT_DIR}/${BAG_NAME}"
 
 echo "[record.sh] Recording to: ${BAG_PATH}"
 
+DEBUG_FLAG=""
+if [ "${debug_choice}" = "y" ]; then
+  DEBUG_FLAG="--log-level debug"
+fi
+
 ros2 bag record \
-  /points \
-  /points_reflection_0 \
-  /points_reflection_1 \
-  /points_reflection_2 \
-  /points_summation \
+  "${TOPICS[@]}" \
+  ${DEBUG_FLAG} \
   -o "${BAG_PATH}" &
 RECORD_PID=$!
 

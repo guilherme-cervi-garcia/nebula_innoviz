@@ -29,10 +29,14 @@
 // InnovizAPI headers
 #include <interface/DeviceApi.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace nebula::ros
@@ -101,10 +105,13 @@ private:
   /// @brief Configure diagnostics (publish rate + liveness monitor).
   void initialize_diagnostics();
 
-  /// @brief Called by InnovizAPI on each new frame. Converts frame data to NebulaPointCloud
-  /// and publishes on /points.
+  /// @brief Called by InnovizAPI on each new frame. Signals the grab thread.
   /// @param frame_id Pointer to the frame ID provided by the InnovizAPI callback.
   void frame_callback(uint32_t * frame_id);
+
+  /// @brief Grab thread loop. Waits for frame_callback signal, calls GrabFrame,
+  /// then publishes the point cloud. Runs for the lifetime of the node.
+  void grab_loop();
 
   /// @brief Convert InnovizAPI frame buffer to NebulaPointCloud and publish.
   /// @param timestamp_ns Frame timestamp in nanoseconds.
@@ -126,6 +133,15 @@ private:
   // Frame attribute buffers — populated during initialization
   std::vector<invz::FrameDataAttributes> attributes_;
   std::vector<invz::FrameDataUserBuffer> buffers_;
+
+  // Grab thread synchronization
+  std::mutex grab_mutex_;
+  std::condition_variable grab_cv_;
+  bool frame_ready_{false};
+  std::atomic<bool> running_{false};
+
+  // Grab thread
+  std::thread grab_thread_;
 };
 
 }  // namespace nebula::ros

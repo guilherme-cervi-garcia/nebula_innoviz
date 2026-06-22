@@ -11,7 +11,7 @@
       sensor_ip: 192.168.0.3
       host_ip: 192.168.0.2
     # InnovizAPI configuration
-    config_file_path: /home/guilherme/autoware/workspace/innoviz_ros2/config/om_config.json
+    config_file_path: om_config.json
     timeout_ms: 1000
     # Point filtering
     false_positive_alarm_threshold: 0.01
