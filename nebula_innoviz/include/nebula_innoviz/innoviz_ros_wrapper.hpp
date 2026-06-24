@@ -29,12 +29,19 @@
 // InnovizAPI headers
 #include <interface/DeviceApi.h>
 
+// Socket headers for sensor connectivity check
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <string>
 #include <thread>
 #include <vector>
@@ -82,16 +89,23 @@ public:
   ~InnovizRosWrapper() override;
 
 private:
-	struct Publishers
-	{
-		rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points;
-		rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points_reflection_0;
-		rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points_reflection_1;
-		rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points_reflection_2;
-		rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points_summation;
-		rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr decode_duration_ms;
-		rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr publish_duration_ms;
-	};
+  /// @brief A grabbed frame ready for publishing — deep copy of InnovizAPI buffers.
+  struct GrabbedFrame
+  {
+    uint64_t timestamp{0};
+    std::vector<invz::FrameDataUserBuffer> buffers;
+  };
+
+  struct Publishers
+  {
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points_reflection_0;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points_reflection_1;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points_reflection_2;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points_summation;
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr decode_duration_ms;
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr publish_duration_ms;
+  };
 
   struct Diagnostics
   {
@@ -105,17 +119,28 @@ private:
   /// @brief Configure diagnostics (publish rate + liveness monitor).
   void initialize_diagnostics();
 
+  /// @brief Poll sensor_ip:cnc_port via TCP every retry_interval until reachable or timeout.
+  /// @return true if sensor became reachable, false if total_timeout elapsed.
+  bool wait_for_sensor(
+    const std::string & ip, uint16_t port,
+    std::chrono::seconds retry_interval,
+    std::chrono::minutes total_timeout);
+
   /// @brief Called by InnovizAPI on each new frame. Signals the grab thread.
   /// @param frame_id Pointer to the frame ID provided by the InnovizAPI callback.
   void frame_callback(uint32_t * frame_id);
 
   /// @brief Grab thread loop. Waits for frame_callback signal, calls GrabFrame,
-  /// then publishes the point cloud. Runs for the lifetime of the node.
+  /// pushes grabbed frame to publish queue. Runs for the lifetime of the node.
   void grab_loop();
 
+  /// @brief Publish thread loop. Pops frames from the queue and publishes them.
+  /// Runs for the lifetime of the node.
+  void publish_loop();
+
   /// @brief Convert InnovizAPI frame buffer to NebulaPointCloud and publish.
-  /// @param timestamp_ns Frame timestamp in nanoseconds.
-  void publish_pointcloud(uint64_t timestamp_ns);
+  /// @param frame Grabbed frame containing deep-copied buffers and timestamp.
+  void publish_pointcloud(const GrabbedFrame & frame);
 
   /// @brief Publish receive/decode/publish debug durations.
   void publish_debug_durations(uint64_t decode_duration_ns, uint64_t publish_duration_ns) const;
@@ -123,6 +148,7 @@ private:
   drivers::InnovizSensorConfiguration config_;
   drivers::InnovizCalibrationData calibration_;
   std::string frame_id_;
+  size_t max_queue_size_{10};
 
   Publishers publishers_;
   Diagnostics diagnostics_;
@@ -140,8 +166,15 @@ private:
   bool frame_ready_{false};
   std::atomic<bool> running_{false};
 
-  // Grab thread
+  // Publish queue
+  std::mutex queue_mutex_;
+  std::condition_variable queue_cv_;
+  std::queue<GrabbedFrame> frame_queue_;
+  std::atomic<uint64_t> dropped_frames_{0};
+
+  // Threads
   std::thread grab_thread_;
+  std::thread publish_thread_;
 };
 
 }  // namespace nebula::ros

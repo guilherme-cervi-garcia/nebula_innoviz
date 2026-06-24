@@ -6,12 +6,26 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="${SCRIPT_DIR}/nebula_innoviz"
-WS_DIR="$(realpath "${SCRIPT_DIR}/..")"
 INNOVIZ_LIB_DIR="${PKG_DIR}/innoviz_api/lib/linux_x86"
-BINARY="/home/guilherme/autoware/install/nebula_innoviz/lib/nebula_innoviz/innoviz_ros_wrapper"
 LDCONF_FILE="/etc/ld.so.conf.d/nebula_innoviz.conf"
 ROS2_LIB_DIR="/opt/ros/humble/lib"
 ROS2_LDCONF_FILE="/etc/ld.so.conf.d/ros2-humble.conf"
+
+# ── Detect workspace root ─────────────────────────────────────────────────────
+WS_DIR="${SCRIPT_DIR}"
+while [[ "${WS_DIR}" != "/" ]]; do
+    if [[ -d "${WS_DIR}/build" && -d "${WS_DIR}/install" ]]; then
+        break
+    fi
+    WS_DIR="$(dirname "${WS_DIR}")"
+done
+
+if [[ "${WS_DIR}" == "/" ]]; then
+    echo "WARNING: Could not find workspace root (no build/ and install/ found). Assuming one level up from package directory."
+    WS_DIR="$(realpath "${SCRIPT_DIR}/..")"
+fi
+
+BINARY="${WS_DIR}/install/nebula_innoviz/lib/nebula_innoviz/innoviz_ros_wrapper"
 
 # Request sudo upfront
 sudo -v
@@ -80,7 +94,6 @@ echo "[3/5] Building..."
 source /opt/ros/humble/setup.bash
 cd "${WS_DIR}"
 colcon build --packages-select nebula_innoviz \
-  --packages-ignore autoware_cmake nebula_core_common nebula_core_decoders nebula_core_ros nebula_innoviz_common \
   --cmake-args -DCMAKE_BUILD_TYPE=Debug
 
 # ── 4. Apply setcap ───────────────────────────────────────────────────────────

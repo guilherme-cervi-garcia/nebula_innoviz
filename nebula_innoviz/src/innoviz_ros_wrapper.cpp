@@ -153,6 +153,13 @@ InnovizRosWrapper::InnovizRosWrapper(const rclcpp::NodeOptions & options)
   }
   config_ = config_or_error.value();
 
+  const auto cnc_port = static_cast<uint16_t>(
+    declare_parameter<int>("connection.cnc_port", 9100, param_read_only()));
+  const auto retry_interval_s =
+    declare_parameter<int>("connection.sensor_connect_retry_interval_s", 5, param_read_only());
+  const auto timeout_min =
+    declare_parameter<int>("connection.sensor_connect_timeout_min", 5, param_read_only());
+
   calibration_.config_file_path =
     declare_parameter<std::string>("config_file_path", param_read_only());
   calibration_.timeout_ms =
@@ -163,6 +170,9 @@ InnovizRosWrapper::InnovizRosWrapper(const rclcpp::NodeOptions & options)
   const auto return_mode_int =
     declare_parameter<int>("return_mode", 0, param_read_only());
   calibration_.return_mode = static_cast<drivers::InnovizReturnMode>(return_mode_int);
+
+  max_queue_size_ = static_cast<size_t>(
+    declare_parameter<int>("max_packet_queue_size", 10, param_read_only()));
 
   // ── 2. Create publishers ──────────────────────────────────────────────────
   publishers_.points =
@@ -183,7 +193,21 @@ InnovizRosWrapper::InnovizRosWrapper(const rclcpp::NodeOptions & options)
   // ── 3. Initialize diagnostics ─────────────────────────────────────────────
   initialize_diagnostics();
 
-  // ── 4. Initialize InnovizAPI device ──────────────────────────────────────
+  // ── 4. Wait for sensor to become reachable ────────────────────────────────
+  RCLCPP_INFO(get_logger(), "Waiting for sensor at %s:%u...",
+    config_.connection.sensor_ip.c_str(), cnc_port);
+
+  if (!wait_for_sensor(
+        config_.connection.sensor_ip,
+        cnc_port,
+        std::chrono::seconds(retry_interval_s),
+        std::chrono::minutes(timeout_min))) {
+    throw std::runtime_error(
+      "Sensor at " + config_.connection.sensor_ip + " unreachable after " +
+      std::to_string(timeout_min) + " minutes — aborting.");
+  }
+
+  // ── 5. Initialize InnovizAPI device ──────────────────────────────────────
   RCLCPP_INFO(get_logger(), "Initializing InnovizOne device with config: %s",
     calibration_.config_file_path.c_str());
 
@@ -193,11 +217,11 @@ InnovizRosWrapper::InnovizRosWrapper(const rclcpp::NodeOptions & options)
     throw std::runtime_error("DeviceInit failed — check config file path and sensor connection.");
   }
 
-  // ── 5. Get frame attributes ───────────────────────────────────────────────
+  // ── 6. Get frame attributes ───────────────────────────────────────────────
   auto attrs = get_attributes_timeout(*device_, calibration_.timeout_ms);
   RCLCPP_INFO(get_logger(), "Got %zu frame attributes", attrs.size());
 
-  // ── 6. Create and activate buffers ───────────────────────────────────────
+  // ── 7. Create and activate buffers ───────────────────────────────────────
   const std::set<invz::GrabType> requested = {
     invz::GRAB_TYPE_MEASURMENTS_REFLECTION0,
     invz::GRAB_TYPE_MEASURMENTS_REFLECTION1,
@@ -211,11 +235,12 @@ InnovizRosWrapper::InnovizRosWrapper(const rclcpp::NodeOptions & options)
   }
   RCLCPP_INFO(get_logger(), "Activated %zu buffers", buffers_.size());
 
-  // ── 7. Start grab thread ──────────────────────────────────────────────────
+  // ── 8. Start grab and publish threads ────────────────────────────────────
   running_ = true;
   grab_thread_ = std::thread(&InnovizRosWrapper::grab_loop, this);
+  publish_thread_ = std::thread(&InnovizRosWrapper::publish_loop, this);
 
-  // ── 8. Register frame callback ────────────────────────────────────────────
+  // ── 9. Register frame callback ────────────────────────────────────────────
   device_->RegisterFrameCallback(
     [this](uint32_t * frame_id) { this->frame_callback(frame_id); });
 
@@ -224,17 +249,61 @@ InnovizRosWrapper::InnovizRosWrapper(const rclcpp::NodeOptions & options)
 
 InnovizRosWrapper::~InnovizRosWrapper()
 {
-  // Signal grab thread to stop and wake it if waiting
   running_ = false;
   grab_cv_.notify_all();
+  queue_cv_.notify_all();
 
   if (grab_thread_.joinable()) {
     grab_thread_.join();
+  }
+  if (publish_thread_.joinable()) {
+    publish_thread_.join();
   }
 
   if (device_) {
     invz::DeviceClose(device_.get());
   }
+}
+
+bool InnovizRosWrapper::wait_for_sensor(
+  const std::string & ip, uint16_t port,
+  std::chrono::seconds retry_interval,
+  std::chrono::minutes total_timeout)
+{
+  const auto deadline = std::chrono::steady_clock::now() + total_timeout;
+  int attempt = 0;
+
+  while (std::chrono::steady_clock::now() < deadline) {
+    ++attempt;
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+      throw std::runtime_error("Failed to create socket for sensor connectivity check");
+    }
+
+    struct timeval tv{1, 0};
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, ip.c_str(), &addr.sin_addr);
+
+    int ret = connect(sock, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr));
+    close(sock);
+
+    if (ret == 0) {
+      RCLCPP_INFO(get_logger(), "Sensor reachable at %s:%u", ip.c_str(), port);
+      return true;
+    }
+
+    RCLCPP_WARN(get_logger(),
+      "Sensor not reachable at %s:%u (attempt %d), retrying in %lds...",
+      ip.c_str(), port, attempt, retry_interval.count());
+    std::this_thread::sleep_for(retry_interval);
+  }
+
+  return false;
 }
 
 void InnovizRosWrapper::initialize_diagnostics()
@@ -295,7 +364,6 @@ void InnovizRosWrapper::grab_loop()
     }
 
     uint64_t timestamp = 0;
-    uint32_t frame_index = 0;
 
     const auto grab_start = std::chrono::high_resolution_clock::now();
     auto res = device_->GrabFrame(
@@ -312,15 +380,51 @@ void InnovizRosWrapper::grab_loop()
 
     diagnostics_.frame_liveness->tick();
 
-    publish_pointcloud(timestamp);
+    // Deep copy buffers into a GrabbedFrame and push to publish queue
+    GrabbedFrame grabbed;
+    grabbed.timestamp = timestamp;
+    grabbed.buffers = buffers_;  // uses FrameDataUserBuffer copy constructor
+
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      if (frame_queue_.size() >= max_queue_size_) {
+        frame_queue_.pop();
+        ++dropped_frames_;
+        RCLCPP_WARN(get_logger(),
+          "Publish queue full — dropped frame (total dropped: %lu)", dropped_frames_.load());
+      }
+      frame_queue_.push(std::move(grabbed));
+    }
+    queue_cv_.notify_one();
   }
 }
 
-void InnovizRosWrapper::publish_pointcloud(uint64_t timestamp_ns)
+void InnovizRosWrapper::publish_loop()
 {
+  while (running_) {
+    GrabbedFrame frame;
+
+    {
+      std::unique_lock<std::mutex> lock(queue_mutex_);
+      queue_cv_.wait(lock, [this] { return !frame_queue_.empty() || !running_; });
+
+      if (!running_ && frame_queue_.empty()) {
+        break;
+      }
+
+      frame = std::move(frame_queue_.front());
+      frame_queue_.pop();
+    }
+
+    publish_pointcloud(frame);
+  }
+}
+
+void InnovizRosWrapper::publish_pointcloud(const GrabbedFrame & frame)
+{
+  const uint64_t timestamp_ns = frame.timestamp;
   const auto decode_start = std::chrono::high_resolution_clock::now();
 
-  // Helper: convert a buffer to NebulaPointCloud
   const auto convert_buffer =
     [&](const invz::FrameDataUserBuffer & buf) -> drivers::NebulaPointCloudPtr {
     const auto * points =
@@ -358,7 +462,6 @@ void InnovizRosWrapper::publish_pointcloud(uint64_t timestamp_ns)
     return cloud;
   };
 
-  // Helper: publish lazily — only if someone is subscribed
   const auto publish_lazy =
     [&](const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pub,
         const drivers::NebulaPointCloudPtr & cloud) {
@@ -373,7 +476,6 @@ void InnovizRosWrapper::publish_pointcloud(uint64_t timestamp_ns)
       pub->publish(std::move(msg));
     };
 
-  // Determine the primary grab type from return_mode
   const auto primary_grab_type = [&]() -> invz::GrabType {
     switch (calibration_.return_mode) {
       case drivers::InnovizReturnMode::REFLECTION_1:
@@ -389,10 +491,9 @@ void InnovizRosWrapper::publish_pointcloud(uint64_t timestamp_ns)
 
   bool did_publish_primary = false;
 
-  for (const auto & buf : buffers_) {
+  for (const auto & buf : frame.buffers) {
     const auto grab_type = buf.dataAttrs.known_type;
 
-    // Select the dedicated publisher for this buffer
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr dedicated_pub;
     switch (grab_type) {
       case invz::GRAB_TYPE_MEASURMENTS_REFLECTION0:
@@ -407,7 +508,6 @@ void InnovizRosWrapper::publish_pointcloud(uint64_t timestamp_ns)
         continue;
     }
 
-    // Check if anyone needs this buffer (dedicated or primary topic)
     const bool is_primary = (grab_type == primary_grab_type);
     const bool primary_has_subscribers =
       is_primary && (publishers_.points->get_subscription_count() > 0 ||
