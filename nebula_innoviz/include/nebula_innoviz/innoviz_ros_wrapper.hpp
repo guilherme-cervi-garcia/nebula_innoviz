@@ -52,28 +52,21 @@ namespace nebula::ros
 struct ConfigError
 {
   enum class Code : uint8_t {
-    PARAMETER_DECLARATION_FAILED,  ///< Parameter declaration/read failed.
-    PARAMETER_VALIDATION_FAILED,   ///< Parameter value failed semantic validation.
+    PARAMETER_DECLARATION_FAILED,
+    PARAMETER_VALIDATION_FAILED,
   };
 
   Code code;
   std::string message;
 };
 
-/// @brief Read and validate InnovizOne driver configuration from ROS parameters.
-/// @param node Node used to declare/read parameters.
-/// @return Parsed configuration or ConfigError on validation failure.
 util::expected<drivers::InnovizSensorConfiguration, ConfigError> load_config_from_ros_parameters(
   rclcpp::Node & node);
 
 /// @brief ROS 2 composable node wrapper for the InnovizOne solid-state LiDAR.
-/// @details Wraps the InnovizAPI to publish NebulaPoint (PointXYZIRCAEDT) point clouds
-/// compatible with Autoware Universe's perception pipeline.
-///
-/// Unlike traditional LiDAR drivers, this wrapper does not support packet-level
-/// recording or offline replay because the InnovizAPI intercepts the UDP layer
-/// internally and provides no access to raw packets. Point cloud recording should
-/// be done by recording the /points topic directly via rosbag2.
+/// @details GrabFrame is called directly from the InnovizAPI frame callback thread,
+/// matching the reference ROS1 implementation. A separate publish thread pops frames
+/// from a bounded queue and publishes them to ROS2 topics.
 ///
 /// @note The node binary requires CAP_NET_RAW capability for the InnovizAPI to open
 /// a pcap handle. Apply after each build:
@@ -82,9 +75,6 @@ util::expected<drivers::InnovizSensorConfiguration, ConfigError> load_config_fro
 class InnovizRosWrapper : public rclcpp::Node
 {
 public:
-  /// @brief Construct the ROS 2 node and initialize the InnovizOne sensor stream.
-  /// @param options Standard ROS 2 component/node options.
-  /// @throws std::runtime_error on invalid configuration or InnovizAPI startup failures.
   explicit InnovizRosWrapper(const rclcpp::NodeOptions & options);
   ~InnovizRosWrapper() override;
 
@@ -93,6 +83,7 @@ private:
   struct GrabbedFrame
   {
     uint64_t timestamp{0};
+    uint64_t enqueue_time_ns{0};
     std::vector<invz::FrameDataUserBuffer> buffers;
   };
 
@@ -116,33 +107,23 @@ private:
     std::optional<LivenessMonitor> frame_liveness;
   };
 
-  /// @brief Configure diagnostics (publish rate + liveness monitor).
   void initialize_diagnostics();
 
-  /// @brief Poll sensor_ip:cnc_port via TCP every retry_interval until reachable or timeout.
-  /// @return true if sensor became reachable, false if total_timeout elapsed.
   bool wait_for_sensor(
     const std::string & ip, uint16_t port,
     std::chrono::seconds retry_interval,
     std::chrono::minutes total_timeout);
 
   /// @brief Called by InnovizAPI on each new frame. Signals the grab thread.
-  /// @param frame_id Pointer to the frame ID provided by the InnovizAPI callback.
   void frame_callback(uint32_t * frame_id);
 
-  /// @brief Grab thread loop. Waits for frame_callback signal, calls GrabFrame,
-  /// pushes grabbed frame to publish queue. Runs for the lifetime of the node.
+  /// @brief Grab thread loop. Waits for callback signal, calls GrabFrame, pushes to queue.
   void grab_loop();
 
   /// @brief Publish thread loop. Pops frames from the queue and publishes them.
-  /// Runs for the lifetime of the node.
   void publish_loop();
 
-  /// @brief Convert InnovizAPI frame buffer to NebulaPointCloud and publish.
-  /// @param frame Grabbed frame containing deep-copied buffers and timestamp.
   void publish_pointcloud(const GrabbedFrame & frame);
-
-  /// @brief Publish receive/decode/publish debug durations.
   void publish_debug_durations(uint64_t decode_duration_ns, uint64_t publish_duration_ns) const;
 
   drivers::InnovizSensorConfiguration config_;
@@ -153,18 +134,19 @@ private:
   Publishers publishers_;
   Diagnostics diagnostics_;
 
-  // InnovizAPI device handle
   std::unique_ptr<invz::IDevice> device_;
 
-  // Frame attribute buffers — populated during initialization
   std::vector<invz::FrameDataAttributes> attributes_;
   std::vector<invz::FrameDataUserBuffer> buffers_;
+
+  std::atomic<bool> running_{false};
+  std::atomic<uint64_t> last_callback_time_ns_{0};
+	std::atomic<uint32_t> last_frame_id_{0};
 
   // Grab thread synchronization
   std::mutex grab_mutex_;
   std::condition_variable grab_cv_;
   bool frame_ready_{false};
-  std::atomic<bool> running_{false};
 
   // Publish queue
   std::mutex queue_mutex_;

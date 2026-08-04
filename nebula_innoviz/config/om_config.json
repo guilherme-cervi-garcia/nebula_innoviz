@@ -2,9 +2,8 @@
 "device_type":"OM",
 "device_ip":"10.1.20.100",
 "cnc_port": 9100,
-"grab_timeout_milliseconds":500,
-"max_packet_queue_size": 10,
-"vb_usage_mode":2,
+"grab_timeout_milliseconds": 500,
+"buffers_count": 5,
 "channels":
 [
     {"type":0,"port":9101},

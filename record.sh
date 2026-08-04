@@ -6,14 +6,27 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="${SCRIPT_DIR}/nebula_innoviz"
-WS_DIR="$(realpath "${SCRIPT_DIR}/..")"
 INNOVIZ_LIB_DIR="${PKG_DIR}/innoviz_api/lib/linux_x86"
-BINARY="/home/guilherme/autoware/install/nebula_innoviz/lib/nebula_innoviz/innoviz_ros_wrapper"
 LDCONF_FILE="/etc/ld.so.conf.d/nebula_innoviz.conf"
 ROS2_LIB_DIR="/opt/ros/humble/lib"
 ROS2_LDCONF_FILE="/etc/ld.so.conf.d/ros2-humble.conf"
+COMPONENT_CONTAINER="$(which component_container 2>/dev/null || find /opt/ros -name component_container 2>/dev/null | head -1)"
 OUTPUT_DIR="${HOME}/recordings"
 WAIT_TIMEOUT=60
+
+# ── Detect workspace root ─────────────────────────────────────────────────────
+WS_DIR="${SCRIPT_DIR}"
+while [[ "${WS_DIR}" != "/" ]]; do
+    if [[ -d "${WS_DIR}/build" && -d "${WS_DIR}/install" ]]; then
+        break
+    fi
+    WS_DIR="$(dirname "${WS_DIR}")"
+done
+
+if [[ "${WS_DIR}" == "/" ]]; then
+    echo "WARNING: Could not find workspace root. Assuming one level up."
+    WS_DIR="$(realpath "${SCRIPT_DIR}/..")"
+fi
 
 DRIVER_PID=""
 RECORD_PID=""
@@ -99,13 +112,16 @@ fi
 echo "[3/5] Building..."
 source /opt/ros/humble/setup.bash
 cd "${WS_DIR}"
-colcon build --packages-select nebula_innoviz \
-  --packages-ignore autoware_cmake nebula_core_common nebula_core_decoders nebula_core_ros nebula_innoviz_common \
+colcon build --packages-select nebula_innoviz_common nebula_innoviz \
   --cmake-args -DCMAKE_BUILD_TYPE=Debug
 
 # ── 4. Apply setcap ───────────────────────────────────────────────────────────
 echo "[4/5] Applying CAP_NET_RAW capability..."
-sudo setcap cap_net_raw,cap_net_admin=eip "${BINARY}"
+if [ -z "${COMPONENT_CONTAINER}" ]; then
+    echo "ERROR: component_container binary not found."
+    exit 1
+fi
+sudo setcap cap_net_raw,cap_net_admin=eip "${COMPONENT_CONTAINER}"
 
 echo "Waiting for the sensor to be ready..."
 sleep 15
@@ -165,12 +181,12 @@ RECORD_PID=$!
 
 sleep 2
 
-# ── 6. Launch driver in background ───────────────────────────────────────────
+# ── 7. Launch driver in background ───────────────────────────────────────────
 echo "[record.sh] Launching driver..."
 ros2 launch nebula_innoviz nebula_innoviz.launch.xml &
 DRIVER_PID=$!
 
-# ── 7. Wait for /points ───────────────────────────────────────────────────────
+# ── 8. Wait for /points ───────────────────────────────────────────────────────
 echo "[record.sh] Waiting for /points (timeout: ${WAIT_TIMEOUT}s)..."
 
 ELAPSED=0
@@ -186,5 +202,4 @@ done
 echo "[record.sh] /points is publishing."
 echo "[record.sh] Press Ctrl+C to stop."
 
-# Wait for recorder to finish (on Ctrl+C, cleanup trap handles it)
 wait "${RECORD_PID}"

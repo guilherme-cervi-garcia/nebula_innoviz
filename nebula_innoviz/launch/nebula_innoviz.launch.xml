@@ -5,7 +5,7 @@
     <arg name="return_mode" default="0"/>
     <arg name="config_file" default="$(find-pkg-share nebula_innoviz)/config/innoviz_one.param.yaml"/>
     <arg name="config_file_path" default="$(find-pkg-share nebula_innoviz)/config/om_config.json"/>
-    <node_container pkg="rclcpp_components" exec="component_container" name="nebula_innoviz_container" namespace="">
+    <node_container pkg="rclcpp_components" exec="component_container" name="nebula_innoviz_container" namespace="" args="">
         <composable_node pkg="nebula_innoviz" plugin="nebula::ros::InnovizRosWrapper" name="nebula_innoviz_ros_wrapper">
             <param from="$(var config_file)" allow_substs="true"/>
             <param name="sensor_model" value="$(var sensor_model)"/>

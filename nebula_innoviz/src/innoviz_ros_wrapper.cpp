@@ -44,7 +44,7 @@ std::vector<invz::FrameDataAttributes> get_attributes(invz::IDevice & device)
 {
   std::vector<invz::FrameDataAttributes> attrs(k_max_attributes);
   size_t nof_attributes = attrs.size();
-  invz::Result res = device.GetFrameDataAttributes(attrs.data(), nof_attributes);
+  invz::Result res = device.GetFrameDataAttributes(attrs.data(), nof_attributes, true);
   if (res.error_code != invz::ERROR_CODE_OK) {
     throw std::runtime_error("GetFrameDataAttributes failed: " + std::string(res.error_message));
   }
@@ -216,7 +216,8 @@ InnovizRosWrapper::InnovizRosWrapper(const rclcpp::NodeOptions & options)
   if (!device_) {
     throw std::runtime_error("DeviceInit failed — check config file path and sensor connection.");
   }
-
+	std::this_thread::sleep_for(std::chrono::seconds(1));
+	
   // ── 6. Get frame attributes ───────────────────────────────────────────────
   auto attrs = get_attributes_timeout(*device_, calibration_.timeout_ms);
   RCLCPP_INFO(get_logger(), "Got %zu frame attributes", attrs.size());
@@ -226,7 +227,8 @@ InnovizRosWrapper::InnovizRosWrapper(const rclcpp::NodeOptions & options)
     invz::GRAB_TYPE_MEASURMENTS_REFLECTION0,
     invz::GRAB_TYPE_MEASURMENTS_REFLECTION1,
     invz::GRAB_TYPE_MEASURMENTS_REFLECTION2,
-    invz::GRAB_TYPE_SUMMATION_REFLECTION0
+    invz::GRAB_TYPE_SUMMATION_REFLECTION0,
+    invz::GRAB_TYPE_METADATA
   };
   buffers_ = create_buffers(attrs, requested);
 
@@ -273,7 +275,7 @@ bool InnovizRosWrapper::wait_for_sensor(
   const auto deadline = std::chrono::steady_clock::now() + total_timeout;
   int attempt = 0;
 
-  while (std::chrono::steady_clock::now() < deadline) {
+  while (std::chrono::steady_clock::now() < deadline && rclcpp::ok()) {
     ++attempt;
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
@@ -339,12 +341,13 @@ void InnovizRosWrapper::initialize_diagnostics()
 
 void InnovizRosWrapper::frame_callback(uint32_t * frame_id)
 {
-  RCLCPP_INFO(get_logger(), "frame_callback called. frameId: %u", *frame_id);
+  last_callback_time_ns_ = std::chrono::steady_clock::now().time_since_epoch().count();
 
   {
     std::lock_guard<std::mutex> lock(grab_mutex_);
     frame_ready_ = true;
   }
+  last_frame_id_.store(*frame_id);
   grab_cv_.notify_one();
 }
 
@@ -353,6 +356,7 @@ void InnovizRosWrapper::grab_loop()
   while (running_) {
     uint32_t frame_number = 0;
 
+    uint64_t callback_time_ns = 0;
     {
       std::unique_lock<std::mutex> lock(grab_mutex_);
       grab_cv_.wait(lock, [this] { return frame_ready_ || !running_; });
@@ -361,17 +365,21 @@ void InnovizRosWrapper::grab_loop()
         break;
       }
       frame_ready_ = false;
+      callback_time_ns = last_callback_time_ns_.load();
     }
 
-    uint64_t timestamp = 0;
-
     const auto grab_start = std::chrono::high_resolution_clock::now();
-    auto res = device_->GrabFrame(
-      buffers_.data(), buffers_.size(), frame_number, timestamp);
+    const double phase_delay_ms =
+      (grab_start.time_since_epoch().count() - callback_time_ns) * 1e-6;
+
+    uint64_t timestamp = 0;
+    auto res = device_->GrabFrame(buffers_.data(), buffers_.size(), frame_number, timestamp, last_frame_id_.load());
+
     const auto grab_end = std::chrono::high_resolution_clock::now();
     const double grab_ms = std::chrono::duration<double, std::milli>(grab_end - grab_start).count();
 
-    RCLCPP_INFO(get_logger(), "GrabFrame took %.2f ms (frame %u)", grab_ms, frame_number);
+    RCLCPP_INFO(get_logger(), "Phase delay: %.2f ms | GrabFrame: %.2f ms (frame %u)",
+      phase_delay_ms, grab_ms, frame_number);
 
     if (res.error_code != invz::ERROR_CODE_OK) {
       RCLCPP_WARN(get_logger(), "GrabFrame failed: %s", res.error_message.c_str());
@@ -380,10 +388,14 @@ void InnovizRosWrapper::grab_loop()
 
     diagnostics_.frame_liveness->tick();
 
-    // Deep copy buffers into a GrabbedFrame and push to publish queue
+    const auto copy_start = std::chrono::high_resolution_clock::now();
     GrabbedFrame grabbed;
     grabbed.timestamp = timestamp;
-    grabbed.buffers = buffers_;  // uses FrameDataUserBuffer copy constructor
+    grabbed.buffers = buffers_;
+    const double copy_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::high_resolution_clock::now() - copy_start).count();
+
+    const auto queue_push_time = std::chrono::high_resolution_clock::now();
 
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -393,9 +405,12 @@ void InnovizRosWrapper::grab_loop()
         RCLCPP_WARN(get_logger(),
           "Publish queue full — dropped frame (total dropped: %lu)", dropped_frames_.load());
       }
+      grabbed.enqueue_time_ns = queue_push_time.time_since_epoch().count();
       frame_queue_.push(std::move(grabbed));
     }
     queue_cv_.notify_one();
+
+    RCLCPP_INFO(get_logger(), "Deep copy: %.2f ms", copy_ms);
   }
 }
 
@@ -415,6 +430,11 @@ void InnovizRosWrapper::publish_loop()
       frame = std::move(frame_queue_.front());
       frame_queue_.pop();
     }
+
+    const double queue_wait_ms =
+      (std::chrono::high_resolution_clock::now().time_since_epoch().count() -
+       frame.enqueue_time_ns) * 1e-6;
+    RCLCPP_INFO(get_logger(), "Queue wait: %.2f ms", queue_wait_ms);
 
     publish_pointcloud(frame);
   }

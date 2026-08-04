@@ -10,6 +10,7 @@ INNOVIZ_LIB_DIR="${PKG_DIR}/innoviz_api/lib/linux_x86"
 LDCONF_FILE="/etc/ld.so.conf.d/nebula_innoviz.conf"
 ROS2_LIB_DIR="/opt/ros/humble/lib"
 ROS2_LDCONF_FILE="/etc/ld.so.conf.d/ros2-humble.conf"
+COMPONENT_CONTAINER="$(which component_container 2>/dev/null || find /opt/ros -name component_container 2>/dev/null | head -1)"
 
 # ── Detect workspace root ─────────────────────────────────────────────────────
 WS_DIR="${SCRIPT_DIR}"
@@ -21,11 +22,9 @@ while [[ "${WS_DIR}" != "/" ]]; do
 done
 
 if [[ "${WS_DIR}" == "/" ]]; then
-    echo "WARNING: Could not find workspace root (no build/ and install/ found). Assuming one level up from package directory."
+    echo "WARNING: Could not find workspace root (no build/ and install/ found). Assuming one level up."
     WS_DIR="$(realpath "${SCRIPT_DIR}/..")"
 fi
-
-BINARY="${WS_DIR}/install/nebula_innoviz/lib/nebula_innoviz/innoviz_ros_wrapper"
 
 # Request sudo upfront
 sudo -v
@@ -93,12 +92,16 @@ fi
 echo "[3/5] Building..."
 source /opt/ros/humble/setup.bash
 cd "${WS_DIR}"
-colcon build --packages-select nebula_innoviz \
+colcon build --packages-select nebula_innoviz_common nebula_innoviz \
   --cmake-args -DCMAKE_BUILD_TYPE=Debug
 
 # ── 4. Apply setcap ───────────────────────────────────────────────────────────
 echo "[4/5] Applying CAP_NET_RAW capability..."
-sudo setcap cap_net_raw,cap_net_admin=eip "${BINARY}"
+if [ -z "${COMPONENT_CONTAINER}" ]; then
+    echo "ERROR: component_container binary not found."
+    exit 1
+fi
+sudo setcap cap_net_raw,cap_net_admin=eip "${COMPONENT_CONTAINER}"
 
 echo "Waiting for the sensor to be ready..."
 sleep 15
